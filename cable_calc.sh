@@ -1,12 +1,12 @@
 #!/bin/bash
 
-# Cable Calculator - Automated Installation Script
+# Cable Calculator - Automated Installation/Update Script
 # Run this inside your Proxmox LXC container after creation
 
 set -e  # Exit on any error
 
 echo "============================================================================="
-echo "  Cable Calculator - Automated Installation"
+echo "  Cable Calculator - Installation/Update Script"
 echo "============================================================================="
 echo ""
 
@@ -16,22 +16,52 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-echo "📦 Step 1/5: Updating system packages..."
-apt update && apt upgrade -y
+# Detect if this is an update or fresh install
+if [ -d "/opt/cable-calculator" ] && [ -f "/opt/cable-calculator/package.json" ]; then
+    INSTALL_TYPE="update"
+    echo "🔄 Existing installation detected - Running UPDATE mode"
+    echo ""
+else
+    INSTALL_TYPE="fresh"
+    echo "🆕 No existing installation found - Running FRESH INSTALL mode"
+    echo ""
+fi
+
+if [ "$INSTALL_TYPE" = "fresh" ]; then
+    echo "📦 Step 1/5: Updating system packages..."
+    apt update && apt upgrade -y
+
+    echo ""
+    echo "📦 Step 2/5: Installing Node.js 18.x..."
+    
+    # Check if Node.js is already installed
+    if command -v node &> /dev/null; then
+        NODE_VERSION=$(node --version)
+        echo "✅ Node.js already installed: $NODE_VERSION"
+    else
+        curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
+        apt install -y nodejs
+        NODE_VERSION=$(node --version)
+        NPM_VERSION=$(npm --version)
+        echo "✅ Node.js installed: $NODE_VERSION"
+        echo "✅ npm installed: $NPM_VERSION"
+    fi
+else
+    echo "⏭️  Skipping system updates (update mode)"
+    echo "⏭️  Skipping Node.js installation (already installed)"
+fi
 
 echo ""
-echo "📦 Step 2/5: Installing Node.js 18.x..."
-curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
-apt install -y nodejs
-
-# Verify installation
-NODE_VERSION=$(node --version)
-NPM_VERSION=$(npm --version)
-echo "✅ Node.js installed: $NODE_VERSION"
-echo "✅ npm installed: $NPM_VERSION"
-
-echo ""
-echo "📁 Step 3/5: Creating application files..."
+if [ "$INSTALL_TYPE" = "fresh" ]; then
+    echo "📁 Step 3/5: Creating application files..."
+else
+    echo "📁 Step 3/5: Updating application files..."
+    # Stop the service before updating
+    if systemctl is-active --quiet cable-calculator; then
+        echo "🛑 Stopping cable-calculator service..."
+        systemctl stop cable-calculator
+    fi
+fi
 
 # Create application directory
 mkdir -p /opt/cable-calculator/public
@@ -161,40 +191,56 @@ cat > public/index.html << 'INDEXHTML'
         trayPath: 15,
         slackPct: 10,
         serverStartU: 5,
-        serverEndU: 38,
         serverCount: 20,
+        serverHeight: 1,
         switchU: 40
       });
+
+      const [error, setError] = useState('');
 
       const [detailedMode, setDetailedMode] = useState(false);
       const [serverList, setServerList] = useState([]);
 
       const generateServerPositions = () => {
         const positions = [];
-        const range = params.serverEndU - params.serverStartU;
+        
+        // Calculate total U needed for all servers
+        const totalUNeeded = params.serverCount * params.serverHeight;
+        const endU = params.serverStartU + totalUNeeded - 1;
+        
+        // Check if servers fit in rack
+        if (endU > params.serverRackU) {
+          setError(`Servers don't fit! Need ${totalUNeeded}U (positions ${params.serverStartU}-${endU}) but rack is only ${params.serverRackU}U`);
+          return [];
+        } else {
+          setError('');
+        }
         
         if (params.serverCount === 1) {
           positions.push({
             id: 1,
             name: 'Server-01',
-            uPosition: params.serverStartU
+            uPosition: params.serverStartU,
+            height: params.serverHeight
           });
           return positions;
         }
         
-        const step = range / (params.serverCount - 1);
-        
+        // Each server takes serverHeight U's
         for (let i = 0; i < params.serverCount; i++) {
           positions.push({
             id: i + 1,
             name: `Server-${String(i + 1).padStart(2, '0')}`,
-            uPosition: Math.round(params.serverStartU + (step * i))
+            uPosition: params.serverStartU + (i * params.serverHeight),
+            height: params.serverHeight
           });
         }
         return positions;
       };
 
-      const calculateCableLength = (serverU, switchU) => {
+      const calculateCableLength = (serverU, switchU, serverHeight = 1) => {
+        // Cable connects at the BOTTOM of the device
+        // Distance from bottom of device to top of rack = (RackHeight - BottomUPosition) * U_HEIGHT
         const serverToTop = (params.serverRackU - serverU) * U_HEIGHT;
         const switchToTop = (params.switchRackU - switchU) * U_HEIGHT;
         
@@ -210,7 +256,22 @@ cat > public/index.html << 'INDEXHTML'
 
       const stats = useMemo(() => {
         const positions = detailedMode ? serverList : generateServerPositions();
-        const lengths = positions.map(s => calculateCableLength(s.uPosition, params.switchU));
+        
+        if (positions.length === 0) {
+          return {
+            positions: [],
+            lengths: [],
+            minLength: 0,
+            maxLength: 0,
+            avgLength: 0,
+            totalLength: 0,
+            grouped: []
+          };
+        }
+        
+        const lengths = positions.map(s => 
+          calculateCableLength(s.uPosition, params.switchU, s.height || 1)
+        );
         
         const minLength = Math.min(...lengths);
         const maxLength = Math.max(...lengths);
@@ -245,7 +306,8 @@ cat > public/index.html << 'INDEXHTML'
         setServerList(prev => [...prev, {
           id: prev.length + 1,
           name: `Server-${String(prev.length + 1).padStart(2, '0')}`,
-          uPosition: 20
+          uPosition: 20,
+          height: 1
         }]);
       };
 
@@ -310,6 +372,12 @@ cat > public/index.html << 'INDEXHTML'
                 </button>
               </div>
 
+              {error && (
+                <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-lg">
+                  <p className="text-red-800 font-semibold">⚠️ {error}</p>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6">
                 <div className="space-y-4">
                   <h3 className="font-semibold text-gray-700 flex items-center gap-2">
@@ -346,11 +414,13 @@ cat > public/index.html << 'INDEXHTML'
                         />
                       </div>
                       <div>
-                        <label className="block text-sm text-gray-600 mb-1">End U Position</label>
+                        <label className="block text-sm text-gray-600 mb-1">Server Height (U)</label>
                         <input
                           type="number"
-                          value={params.serverEndU}
-                          onChange={(e) => updateParam('serverEndU', e.target.value)}
+                          min="1"
+                          max="8"
+                          value={params.serverHeight}
+                          onChange={(e) => updateParam('serverHeight', e.target.value)}
                           className="w-full px-3 py-2 border rounded-lg"
                         />
                       </div>
@@ -552,7 +622,14 @@ echo "✅ Application files created"
 
 echo ""
 echo "📦 Step 4/5: Installing Node.js dependencies..."
-npm install --production
+
+if [ "$INSTALL_TYPE" = "update" ]; then
+    # Clean install for updates
+    rm -rf node_modules package-lock.json
+    npm install --production
+else
+    npm install --production
+fi
 
 echo ""
 echo "🔧 Step 5/5: Setting up systemd service..."
@@ -580,8 +657,11 @@ SERVICE
 # Reload systemd
 systemctl daemon-reload
 
-# Enable service to start on boot
-systemctl enable cable-calculator
+if [ "$INSTALL_TYPE" = "fresh" ]; then
+    # Enable service to start on boot
+    systemctl enable cable-calculator
+    echo "✅ Service enabled for auto-start on boot"
+fi
 
 # Start the service
 systemctl start cable-calculator
@@ -599,7 +679,11 @@ fi
 
 echo ""
 echo "============================================================================="
-echo "  ✅ Installation Complete!"
+if [ "$INSTALL_TYPE" = "fresh" ]; then
+    echo "  ✅ Installation Complete!"
+else
+    echo "  ✅ Update Complete!"
+fi
 echo "============================================================================="
 echo ""
 echo "📊 Service Status:"
@@ -616,8 +700,15 @@ echo "   Restart service:  systemctl restart cable-calculator"
 echo "   Stop service:     systemctl stop cable-calculator"
 echo "   Start service:    systemctl start cable-calculator"
 echo "   Check status:     systemctl status cable-calculator"
+if [ "$INSTALL_TYPE" = "fresh" ]; then
+    echo "   Update app:       curl -o /root/install.sh [URL] && bash /root/install.sh"
+fi
 echo ""
 echo "📁 Application location: /opt/cable-calculator"
 echo ""
-echo "🎉 Open your browser to: http://$CONTAINER_IP"
+if [ "$INSTALL_TYPE" = "fresh" ]; then
+    echo "🎉 Open your browser to: http://$CONTAINER_IP"
+else
+    echo "🎉 Refresh your browser at: http://$CONTAINER_IP"
+fi
 echo "============================================================================="
